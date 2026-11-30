@@ -129,10 +129,6 @@ def collect(cfg, a, out) -> int:
     counter = StepCounter(out / "cost.json")
     ep_file = out / "episodes.jsonl"
     done = [json.loads(x) for x in ep_file.read_text().splitlines() if x.strip()] if ep_file.exists() else []
-    d = counter.reconcile("diagnostic", sum(r["steps"] for r in done), "aborted",
-                          "steps of an interrupted episode (not in episodes.jsonl)")
-    if d:
-        log(f"[cost] reconciled {d:+d} diagnostic steps with the committed episodes")
     counter.set_limit(LIMIT_BUCKETS, a.step_limit)  # aborted steps keep counting toward the ceiling
     prov = make_provider(cfg, counter)
     task = make_task(cfg, a.task_id, counter, prov)
@@ -146,6 +142,7 @@ def collect(cfg, a, out) -> int:
         old = read_json(out / "meta.json")
         if old is not None and {k: old.get(k) for k in meta} != meta:
             log(f"[stop] {out}/meta.json was written with different settings; use a new --out or --force")
+            task.close()
             return 3
         # weights, config, splits, restore mode, provider / env code: checked BEFORE anything is overwritten
         fpr.check_or_write(out, fpr.common(cfg, a.task_id, prov, sp), cfg, log)
@@ -156,6 +153,11 @@ def collect(cfg, a, out) -> int:
     except BaseException:
         task.close()
         raise
+    # cost.json is touched only after the contract checks passed
+    d = counter.reconcile("diagnostic", sum(r["steps"] for r in done), "aborted",
+                          "steps of an interrupted episode (not in episodes.jsonl)")
+    if d:
+        log(f"[cost] reconciled {d:+d} diagnostic steps with the committed episodes")
     write_manifest(cfg, out / "run_manifest.json", prov, {"args": vars(a)})
     write_json(out / "meta.json", dict(meta, complete=False))
     done_ids = {r["init_state_id"] for r in done}
@@ -264,10 +266,15 @@ def check_records(meta, recs, repro) -> list:
     checks = repro.get("checks", [])
     need = min(meta.get("repro_episodes", 0), sum(any(v.get("reached") for v in r.get("points", {}).values()) for r in recs))
     n_eps = len({c.get("init_state_id") for c in checks})
+    have = {(c.get("init_state_id"), c.get("point")) for c in checks if c.get("ok")}
+    lacking = sorted((r["init_state_id"], int(p)) for r in recs if r.get("repro")
+                     for p, v in r.get("points", {}).items() if v.get("reached") and (r["init_state_id"], int(p)) not in have)
     if repro.get("failed") or not all(c.get("ok") for c in checks):
         why.append("reproduction FAILED")
     elif n_eps < need:
         why.append(f"reproduction checked on {n_eps} episodes, {need} required")
+    elif lacking:
+        why.append(f"reproduction missing for (start, point) {lacking}")
     return why
 
 

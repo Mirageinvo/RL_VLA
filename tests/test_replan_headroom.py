@@ -234,7 +234,9 @@ def test_resume_with_another_checkpoint_is_refused_before_anything_is_written(tm
     assert rh.collect(cfg, a, out) == 2
     n_rec, meta0, manifests = len(_recs(out)), (out / "meta.json").read_text(), holder["manifests"]
     cfg2, a2, _, holder2 = _setup(tmp_path, monkeypatch, ckpt="other")
+    cost0 = (out / "cost.json").read_text()
     assert rh.collect(cfg2, a2, out) == 3
+    assert (out / "cost.json").read_text() == cost0  # refused before any re-booking
     assert len(_recs(out)) == n_rec and (out / "meta.json").read_text() == meta0 and holder2["manifests"] == 0
     assert manifests == 1
 
@@ -265,3 +267,17 @@ def test_incomplete_log_is_not_a_decision(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["replan_headroom.py", "--config", str(cfg_path), "--task-id", "8",
                                       "--out", str(out), "--analyze-only"])
     assert rh.main() == 2
+
+
+def test_reproduction_must_cover_every_reached_point(tmp_path, monkeypatch):
+    rh = _load("replan_headroom")
+    cfg, a, _, _ = _setup(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    assert rh.collect(cfg, a, out) == 0 and rh.analyze(out)["valid"]
+    rep = json.loads((out / "reproduction.json").read_text())
+    sid = next(r["init_state_id"] for r in _recs(out) if r["repro"] and all(v["reached"] for v in r["points"].values()))
+    rep["checks"] = [c for c in rep["checks"] if not (c["init_state_id"] == sid and c["point"] == POINTS[1])]
+    (out / "reproduction.json").write_text(json.dumps(rep))
+    r = rh.analyze(out)
+    assert not r["valid"] and any("reproduction missing" in w and str(sid) in w for w in r["reasons"])
