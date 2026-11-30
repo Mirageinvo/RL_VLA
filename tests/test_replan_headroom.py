@@ -12,6 +12,7 @@ from flow_residual_rl.providers.gr00t import Proposal, model_to_env
 
 from fakes import FakeTask
 from test_continuation import _load
+from test_review_regressions import pilot_cfg
 
 C, CAP, POINTS = 8, 64, [12, 36]
 
@@ -21,6 +22,9 @@ class SeedProvider:
 
     def __init__(self):
         self.counter, self.seeds = None, []
+
+    def metadata(self):
+        return {"C": C, "fake": "seed-provider"}
 
     def propose(self, observation, task, seed):
         self.seeds.append(int(seed))
@@ -33,8 +37,8 @@ class SeedProvider:
                         proprio=np.zeros(8, np.float32), base_seed=int(seed), metadata={}, raw_chunk=raw)
 
 
-def _setup(tmp_path, monkeypatch, n_states=12, goal=0.6, restore_bias=0.0):
-    holder = {}
+def _setup(tmp_path, monkeypatch, n_states=12, goal=0.6, restore_bias=0.0, ckpt="ckpt"):
+    holder = {"manifests": 0}
     prov = SeedProvider()
 
     def make_task(cfg, tid, counter, p):
@@ -49,8 +53,11 @@ def _setup(tmp_path, monkeypatch, n_states=12, goal=0.6, restore_bias=0.0):
     monkeypatch.setattr(pipeline, "task_splits", lambda cfg, t: {"train": list(range(n_tr)),
                                                                  "validation": list(range(n_tr, n_states)),
                                                                  "evaluation": [99]})
-    monkeypatch.setattr(pipeline, "write_manifest", lambda *a, **k: None)
-    cfg = {"execution_horizon": C, "episode_cap": CAP, "restore_mode": "snapshot"}
+    monkeypatch.setattr(pipeline, "write_manifest", lambda *a, **k: holder.__setitem__("manifests", holder["manifests"] + 1))
+    ck = tmp_path / ckpt
+    ck.mkdir(exist_ok=True)
+    (ck / "model.safetensors").write_bytes(ckpt.encode() * 8)
+    cfg = pilot_cfg(tmp_path, checkpoint_dir=str(ck), execution_horizon=C, episode_cap=CAP, restore_mode="snapshot")
     args = SimpleNamespace(task_id=8, points=POINTS, splits=["train", "validation"], episodes=n_states,
                            repro_episodes=2, repro_tol=1e-12, min_rescues=1, step_limit=10**6)
     return cfg, args, prov, holder
@@ -139,6 +146,8 @@ def test_restore_mismatch_stops_with_exit_4(tmp_path, monkeypatch):
     assert rh.collect(cfg, a, out) == 4
     rep = json.loads((out / "reproduction.json").read_text())
     assert not rep["failed"]["ok"] and not (out / "episodes.jsonl").exists()
+    r = rh.analyze(out)
+    assert r["decision"] == "insufficient_data" and not r["repro_ok"]
 
 
 def test_budget_stop_then_resume_gives_the_same_records(tmp_path, monkeypatch):
@@ -171,8 +180,7 @@ def test_settings_change_is_refused(tmp_path, monkeypatch):
     out.mkdir()
     assert rh.collect(cfg, a, out) == 0
     a.points = [12]
-    with pytest.raises(SystemExit):
-        rh.collect(cfg, a, out)
+    assert rh.collect(cfg, a, out) == 3
 
 
 def test_analysis_counts_union_and_timing_gain(tmp_path):
@@ -180,16 +188,18 @@ def test_analysis_counts_union_and_timing_gain(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     meta = {"task_id": 8, "points": [180, 420], "C": 8, "cap": 720, "splits": ["train"], "episodes": 5,
-            "min_rescues": 2, "complete": True}
+            "min_rescues": 2, "complete": True, "repro_episodes": 1,
+            "planned_starts": [[i, "train"] for i in range(5)]}
     (out / "meta.json").write_text(json.dumps(meta))
-    (out / "reproduction.json").write_text(json.dumps({"checks": [{"ok": True}]}))
+    (out / "reproduction.json").write_text(json.dumps({"checks": [{"ok": True, "init_state_id": 0}]}))
 
     def rec(sid, nom, l180, l420):
         pts = {}
         for p, lab in (("180", l180), ("420", l420)):
             pts[p] = {"reached": False} if lab is None else {
                 "reached": True, "label": lab, "replan": {"success": bool(nom) + lab == 1, "extra_latency_s": 0.1}}
-        return {"init_state_id": sid, "nominal": {"success": nom, "length": 720, "calls": 90}, "points": pts, "steps": 10}
+        length = 720 if l180 is not None else 100
+        return {"init_state_id": sid, "nominal": {"success": nom, "length": length, "calls": 90}, "points": pts, "steps": 10}
 
     recs = [rec(0, False, 1, 0), rec(1, False, 0, 1), rec(2, False, 1, 1), rec(3, True, -1, 0), rec(4, True, None, None)]
     (out / "episodes.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
@@ -199,4 +209,59 @@ def test_analysis_counts_union_and_timing_gain(tmp_path):
     assert r["rescued_any_point"] == 3 and r["rescued_only_at"] == {"180": [0], "420": [1]}
     assert r["oracle_best_fixed_point_rescues"] == 2 and r["oracle_choice_of_point_adds"] == 1
     assert r["per_point"]["180"]["sr_always_replan"] == pytest.approx((2 + 2 - 1) / 5)
-    assert r["decision"] == "continue"
+    assert r["decision"] == "continue" and r["valid"] and r["reasons"] == []
+
+
+def test_step_ceiling_counts_aborted_steps_on_resume(tmp_path, monkeypatch):
+    rh = _load("replan_headroom")
+    cfg, a, _, _ = _setup(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    a.step_limit = 300
+    assert rh.collect(cfg, a, out) == 2
+    for _ in range(2):  # resuming with the same ceiling cannot spend more
+        assert rh.collect(cfg, a, out) == 2
+        st = json.loads((out / "cost.json").read_text())["steps"]
+        assert st["diagnostic"] + st["aborted"] <= 300
+
+
+def test_resume_with_another_checkpoint_is_refused_before_anything_is_written(tmp_path, monkeypatch):
+    rh = _load("replan_headroom")
+    cfg, a, _, holder = _setup(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    a.step_limit = 300
+    assert rh.collect(cfg, a, out) == 2
+    n_rec, meta0, manifests = len(_recs(out)), (out / "meta.json").read_text(), holder["manifests"]
+    cfg2, a2, _, holder2 = _setup(tmp_path, monkeypatch, ckpt="other")
+    assert rh.collect(cfg2, a2, out) == 3
+    assert len(_recs(out)) == n_rec and (out / "meta.json").read_text() == meta0 and holder2["manifests"] == 0
+    assert manifests == 1
+
+
+def test_incomplete_log_is_not_a_decision(tmp_path, monkeypatch):
+    import sys
+
+    import yaml
+
+    rh = _load("replan_headroom")
+    cfg, a, _, _ = _setup(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    assert rh.collect(cfg, a, out) == 0
+    assert rh.analyze(out)["valid"]
+    lines = (out / "episodes.jsonl").read_text().splitlines()
+    (out / "episodes.jsonl").write_text(lines[0] + "\n")  # meta.json still says complete
+    r = rh.analyze(out)
+    assert not r["valid"] and r["decision"] == "insufficient_data" and any("missing" in w for w in r["reasons"])
+    (out / "episodes.jsonl").write_text("\n".join([lines[0]] * 2 + lines[1:]) + "\n")  # duplicate record
+    assert rh.analyze(out)["decision"] == "insufficient_data"
+    rec = json.loads(lines[0])
+    rec["points"].pop("36")
+    (out / "episodes.jsonl").write_text("\n".join([json.dumps(rec)] + lines[1:]) + "\n")  # a point without a record
+    assert rh.analyze(out)["decision"] == "insufficient_data"
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(sys, "argv", ["replan_headroom.py", "--config", str(cfg_path), "--task-id", "8",
+                                      "--out", str(out), "--analyze-only"])
+    assert rh.main() == 2

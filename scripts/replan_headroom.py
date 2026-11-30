@@ -28,7 +28,12 @@ what choosing the point per episode adds over the best fixed point, calls and ex
 
   python scripts/replan_headroom.py --config configs/pilot.yaml --task-id 8
   python scripts/replan_headroom.py --config configs/pilot.yaml --task-id 8 --analyze-only
-Output: runs/diagnostics/replan_task<id>/ (exit 0 complete; 2 incomplete; 4 not reproduced)
+Resuming checks the experiment fingerprint (weights, config, splits, restore mode, env / provider
+code) and the settings before anything is overwritten (exit 3 on a mismatch). The step ceiling
+--step-limit covers diagnostic + aborted steps (an interrupted episode's steps stay counted).
+The analysis is valid only if the records match the planned starts exactly (each once, every
+point recorded and consistent) and the reproduction checks passed; else exit 2 (4: reproduction).
+Output: runs/diagnostics/replan_task<id>/ (exit 0 valid; 2 incomplete; 3 contract mismatch; 4 not reproduced)
 """
 import json
 import sys
@@ -40,6 +45,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 
 from flow_residual_rl.config import base_parser, derive_seed, load_config, read_json, write_json
+
+
+LIMIT_BUCKETS = ("diagnostic", "aborted")
 
 
 def log(*a):
@@ -116,6 +124,8 @@ def collect(cfg, a, out) -> int:
     bad = [p for p in P if p % C == 0 or not 0 < p < cap]
     if bad:
         sys.exit(f"points {bad}: must be mid-chunk (p % {C} != 0) and inside (0, {cap})")
+    from flow_residual_rl import fingerprint as fpr
+
     counter = StepCounter(out / "cost.json")
     ep_file = out / "episodes.jsonl"
     done = [json.loads(x) for x in ep_file.read_text().splitlines() if x.strip()] if ep_file.exists() else []
@@ -123,18 +133,31 @@ def collect(cfg, a, out) -> int:
                           "steps of an interrupted episode (not in episodes.jsonl)")
     if d:
         log(f"[cost] reconciled {d:+d} diagnostic steps with the committed episodes")
-    counter.set_limit(("diagnostic",), a.step_limit)
+    counter.set_limit(LIMIT_BUCKETS, a.step_limit)  # aborted steps keep counting toward the ceiling
     prov = make_provider(cfg, counter)
     task = make_task(cfg, a.task_id, counter, prov)
+    try:
+        sp = task_splits(cfg, task)
+        eps = episode_list(sp, a.splits, a.episodes)
+        meta = {"task_id": a.task_id, "points": P, "C": C, "cap": cap, "splits": a.splits, "episodes": a.episodes,
+                "repro_episodes": a.repro_episodes, "repro_tol": a.repro_tol, "min_rescues": a.min_rescues,
+                "planned_starts": [[sid, split] for sid, split in eps],
+                "seeds": {"regular": "derive_seed('base', key, elapsed // C)", "extra": "derive_seed('replan-extra', key, p)"}}
+        old = read_json(out / "meta.json")
+        if old is not None and {k: old.get(k) for k in meta} != meta:
+            log(f"[stop] {out}/meta.json was written with different settings; use a new --out or --force")
+            return 3
+        # weights, config, splits, restore mode, provider / env code: checked BEFORE anything is overwritten
+        fpr.check_or_write(out, fpr.common(cfg, a.task_id, prov, sp), cfg, log)
+    except fpr.ContractMismatch as e:
+        log(f"[stop] {e}")
+        task.close()
+        return 3
+    except BaseException:
+        task.close()
+        raise
     write_manifest(cfg, out / "run_manifest.json", prov, {"args": vars(a)})
-    meta = {"task_id": a.task_id, "points": P, "C": C, "cap": cap, "splits": a.splits, "episodes": a.episodes,
-            "repro_episodes": a.repro_episodes, "repro_tol": a.repro_tol, "min_rescues": a.min_rescues,
-            "seeds": {"regular": "derive_seed('base', key, elapsed // C)", "extra": "derive_seed('replan-extra', key, p)"}}
-    old = read_json(out / "meta.json")
-    if old is not None and {k: old.get(k) for k in meta} != meta:
-        sys.exit(f"{out}/meta.json was written with different settings; use a new --out or --force")
     write_json(out / "meta.json", dict(meta, complete=False))
-    eps = episode_list(task_splits(cfg, task), a.splits, a.episodes)
     done_ids = {r["init_state_id"] for r in done}
     n_repro = sum(1 for r in done if r.get("repro"))
     repro = read_json(out / "reproduction.json", {"checks": []})
@@ -213,10 +236,57 @@ def collect(cfg, a, out) -> int:
 # ----------------------------------------------------------------------------- analysis
 
 
+def check_records(meta, recs, repro) -> list:
+    """Reasons the records cannot support a decision (empty list = usable)."""
+    why = []
+    if not meta.get("complete"):
+        why.append("run not complete")
+    planned = [tuple(x) for x in meta.get("planned_starts", [])]
+    got = [r.get("init_state_id") for r in recs]
+    if not planned:
+        why.append("no planned start list in meta.json")
+    if len(got) != len(set(got)):
+        why.append("duplicate episode records")
+    missing = sorted({s for s, _ in planned} - set(got))
+    extra = sorted(set(got) - {s for s, _ in planned})
+    if missing or extra:
+        why.append(f"records do not match the planned starts (missing {missing}, unexpected {extra})")
+    for r in recs:
+        for p in meta["points"]:
+            v = r.get("points", {}).get(str(p))
+            if v is None:
+                why.append(f"start {r.get('init_state_id')}: no record for point {p}")
+            elif v.get("reached") != (r["nominal"]["length"] > p):
+                why.append(f"start {r.get('init_state_id')}: point {p} reached={v.get('reached')} but nominal length "
+                           f"{r['nominal']['length']}")
+            elif v["reached"] and ("replan" not in v or v.get("label") != int(v["replan"]["success"]) - int(r["nominal"]["success"])):
+                why.append(f"start {r.get('init_state_id')}: point {p} has no consistent replan outcome / label")
+    checks = repro.get("checks", [])
+    need = min(meta.get("repro_episodes", 0), sum(any(v.get("reached") for v in r.get("points", {}).values()) for r in recs))
+    n_eps = len({c.get("init_state_id") for c in checks})
+    if repro.get("failed") or not all(c.get("ok") for c in checks):
+        why.append("reproduction FAILED")
+    elif n_eps < need:
+        why.append(f"reproduction checked on {n_eps} episodes, {need} required")
+    return why
+
+
 def analyze(out: Path) -> dict:
     meta = read_json(out / "meta.json")
-    recs = [json.loads(x) for x in (out / "episodes.jsonl").read_text().splitlines() if x.strip()]
+    recs = [json.loads(x) for x in (out / "episodes.jsonl").read_text().splitlines() if x.strip()] \
+        if (out / "episodes.jsonl").exists() else []
     repro = read_json(out / "reproduction.json", {"checks": []})
+    why = check_records(meta, recs, repro)
+    if not recs:
+        why.append("no episode records")
+    structural = [w for w in why if "no record for point" in w or "duplicate" in w or w == "no episode records"]
+    if structural:
+        res = {"valid": False, "reasons": why, "decision": "insufficient_data", "n_episodes": len(recs),
+               "repro_ok": "reproduction FAILED" not in why}
+        write_json(out / "decision.json", res)
+        (out / "analysis.md").write_text("# One extra GR00T call: headroom\n\n**decision: insufficient_data**\n\n"
+                                         + "\n".join(f"- {w}" for w in why) + "\n")
+        return res
     P = [str(p) for p in meta["points"]]
     nom = np.array([r["nominal"]["success"] for r in recs], bool)
     fails = {r["init_state_id"] for r in recs if not r["nominal"]["success"]}
@@ -238,14 +308,14 @@ def analyze(out: Path) -> dict:
               for p in P}
     best_fixed = max((per[p]["rescued"] for p in P), default=0)
     n = len(recs)
-    sufficient = bool(meta.get("complete")) and all(c["ok"] for c in repro["checks"]) and len(repro["checks"]) > 0
+    sufficient = not why
     res = {"n_episodes": n, "nominal_sr": float(nom.mean()) if n else None, "nominal_failures": len(fails),
            "per_point": per, "rescued_any_point": len(union), "rescued_any_point_ids": sorted(union),
            "rescued_only_at": unique, "oracle_best_fixed_point_rescues": best_fixed,
            "oracle_choice_of_point_adds": len(union) - best_fixed,
            "calls_nominal_mean": float(np.mean([r["nominal"]["calls"] for r in recs])) if n else None,
-           "repro_checks": len(repro["checks"]), "repro_ok": all(c["ok"] for c in repro["checks"]),
-           "complete": bool(meta.get("complete")), "valid": sufficient,
+           "repro_checks": len(repro["checks"]), "repro_ok": "reproduction FAILED" not in why,
+           "complete": bool(meta.get("complete")), "valid": sufficient, "reasons": why,
            "steps": int(sum(r["steps"] for r in recs)), "min_rescues": meta["min_rescues"]}
     res["decision"] = ("insufficient_data" if not sufficient else
                        "continue" if len(union) >= meta["min_rescues"] else "stop_no_headroom")
@@ -273,7 +343,7 @@ def render(r, meta) -> str:
           f"oracle at the best fixed point (replan only where it rescues): {r['oracle_best_fixed_point_rescues']}; "
           f"choosing the point per episode adds {r['oracle_choice_of_point_adds']}", "",
           f"mean regular calls per nominal episode {r['calls_nominal_mean']:.1f}; a branch adds exactly 1 extra call", "",
-          f"**decision: {r['decision']}**", ""]
+          f"**decision: {r['decision']}**", ""] + [f"- not usable: {w}" for w in r["reasons"]] + [""]
     return "\n".join(L)
 
 
@@ -301,11 +371,12 @@ def main():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     code = 0 if a.analyze_only else collect(cfg, a, out)
-    if (out / "episodes.jsonl").exists() and read_json(out / "meta.json") is not None:
-        analyze(out)
-        print((out / "analysis.md").read_text())
-    if code == 0 and not read_json(out / "meta.json", {}).get("complete"):
-        code = 2
+    if code == 3 or read_json(out / "meta.json") is None:
+        return code or 2
+    res = analyze(out)
+    print((out / "analysis.md").read_text())
+    if code == 0 and not res["valid"]:  # also for --analyze-only: never exit 0 on unusable records
+        code = 4 if not res["repro_ok"] else 2
     return code
 
 
